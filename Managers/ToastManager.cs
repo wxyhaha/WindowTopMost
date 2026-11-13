@@ -12,10 +12,10 @@ internal enum ToastType
 
 /// <summary>
 /// Toast 通知管理器。
-/// 在屏幕右下角显示短暂的提示消息，约 800ms 后自动消失。
+/// 在目标屏幕右下角显示提示消息，警告停留时间更长。
 /// 同一时间只显示一个 Toast，新的会替换旧的。
 /// </summary>
-internal class ToastManager
+internal class ToastManager : IDisposable
 {
     // 同一时间只保留一个 Toast 实例
     private Forms.ToastForm? _currentToast;
@@ -46,9 +46,15 @@ internal class ToastManager
             toast.Show();
             _currentToast = toast;
         }
-        catch
+        catch (Exception ex)
         {
-            // Toast 失败不影响主功能
+            AppLog.Write("显示通知失败", ex);
         }
+    }
+
+    public void Dispose()
+    {
+        _currentToast?.Dispose();
+        _currentToast = null;
     }
 }

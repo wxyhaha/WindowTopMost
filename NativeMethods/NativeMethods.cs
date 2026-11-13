@@ -42,6 +42,7 @@ internal enum WindowStyles : uint
 {
     WS_POPUP = 0x80000000u,
     WS_VISIBLE = 0x10000000,
+    WS_DISABLED = 0x08000000,
     WS_CLIPCHILDREN = 0x02000000,
     WS_CLIPSIBLINGS = 0x04000000,
 }
@@ -85,6 +86,12 @@ internal static class WinEvent
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
     public const uint EVENT_OBJECT_HIDE = 0x8003;
+    public const uint EVENT_OBJECT_SHOW = 0x8002;
+    public const uint EVENT_OBJECT_CLOAKED = 0x8017;
+    public const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+    public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
 
     // ---- 系统事件（拖拽感知） ----
     /// <summary>窗口开始移动/缩放。</summary>
@@ -104,19 +111,8 @@ internal static class WinEvent
 /// </summary>
 internal static class WM
 {
+    public const int WM_ENDSESSION = 0x0016;
     public const int WM_HOTKEY = 0x0312;
-    public const int WM_DESTROY = 0x0002;
-    public const int WM_NCHITTEST = 0x0084;
-}
-
-/// <summary>
-/// WM_NCHITTEST 返回值。
-/// </summary>
-internal enum HitTestResult
-{
-    HTTRANSPARENT = -1,
-    HTCLIENT = 1,
-    HTCAPTION = 2,
 }
 
 /// <summary>
@@ -158,22 +154,13 @@ internal struct RECT
         new() { Left = x, Top = y, Right = x + w, Bottom = y + h };
 }
 
-/// <summary>
-/// WNDCLASS 结构体，用于 RegisterClass。
-/// </summary>
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-internal struct WNDCLASS
+[StructLayout(LayoutKind.Sequential)]
+internal struct DWM_BLURBEHIND
 {
-    public uint style;
-    public IntPtr lpfnWndProc;
-    public int cbClsExtra;
-    public int cbWndExtra;
-    public IntPtr hInstance;
-    public IntPtr hIcon;
-    public IntPtr hCursor;
-    public IntPtr hbrBackground;
-    public string? lpszMenuName;
-    public string lpszClassName;
+    public uint Flags;
+    [MarshalAs(UnmanagedType.Bool)] public bool Enable;
+    public IntPtr Region;
+    [MarshalAs(UnmanagedType.Bool)] public bool TransitionOnMaximized;
 }
 
 #endregion
@@ -206,9 +193,31 @@ internal static class User32
     [DllImport(DllName)]
     internal static extern IntPtr GetForegroundWindow();
 
-    /// <summary>获取窗口标题文本长度（字符数）。</summary>
+    [DllImport(DllName)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport(DllName)]
+    internal static extern short GetAsyncKeyState(int virtualKey);
+
+    [DllImport(DllName)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport(DllName)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsZoomed(IntPtr hwnd);
+
+    [DllImport(DllName)]
+    internal static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+
+    [DllImport(DllName, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint colorKey, byte alpha, uint flags);
+
+    /// <summary>获取窗口类名。</summary>
     [DllImport(DllName, SetLastError = true, CharSet = CharSet.Unicode)]
-    internal static extern int GetWindowTextLengthW(IntPtr hWnd);
+    internal static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
     /// <summary>获取窗口标题文本。</summary>
     [DllImport(DllName, SetLastError = true, CharSet = CharSet.Unicode)]
@@ -245,11 +254,6 @@ internal static class User32
     [DllImport(DllName, SetLastError = true)]
     internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-    /// <summary>关闭窗口。</summary>
-    [DllImport(DllName, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool DestroyWindow(IntPtr hWnd);
-
     // ---- Hotkey API ----
 
     /// <summary>注册全局热键。</summary>
@@ -280,31 +284,9 @@ internal static class User32
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
-    // ---- Window Creation ----
-
-    /// <summary>创建窗口。</summary>
-    [DllImport(DllName, SetLastError = true, CharSet = CharSet.Unicode)]
-    internal static extern IntPtr CreateWindowExW(
-        ExtendedWindowStyles dwExStyle,
-        string lpClassName,
-        string? lpWindowName,
-        WindowStyles dwStyle,
-        int X,
-        int Y,
-        int nWidth,
-        int nHeight,
-        IntPtr hWndParent,
-        IntPtr hMenu,
-        IntPtr hInstance,
-        IntPtr lpParam);
-
-    /// <summary>获取窗口长指针值（用于获取/设置样式）。</summary>
+    /// <summary>获取窗口长指针值（用于获取样式）。</summary>
     [DllImport(DllName, SetLastError = true)]
     internal static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
-
-    /// <summary>设置窗口长指针值。</summary>
-    [DllImport(DllName, SetLastError = true)]
-    internal static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
     /// <summary>设置窗口显示状态。</summary>
     [DllImport(DllName, SetLastError = true)]
@@ -313,12 +295,6 @@ internal static class User32
 
     /// <summary>窗口长样式索引（GWL_EXSTYLE）。</summary>
     internal const int GWL_EXSTYLE = -20;
-
-    // ---- Window Class Registration ----
-
-    /// <summary>注册窗口类。</summary>
-    [DllImport(DllName, SetLastError = true, CharSet = CharSet.Unicode)]
-    internal static extern ushort RegisterClassW(ref WNDCLASS lpWndClass);
 }
 
 #endregion
@@ -328,6 +304,12 @@ internal static class User32
 internal static class DwmApi
 {
     private const string DllName = "dwmapi.dll";
+
+    [DllImport(DllName)]
+    internal static extern int DwmEnableBlurBehindWindow(IntPtr hwnd, in DWM_BLURBEHIND blur);
+
+    [DllImport(DllName)]
+    internal static extern int DwmFlush();
 
     /// <summary>设置 DWM 窗口属性（如圆角）。</summary>
     [DllImport(DllName)]
@@ -344,19 +326,19 @@ internal static class DwmApi
         int dwAttribute,
         out RECT pvAttribute,
         int cbAttribute);
+
+    [DllImport(DllName, EntryPoint = "DwmGetWindowAttribute")]
+    internal static extern int GetCloaked(IntPtr hwnd, int attribute, out int value, int size);
 }
 
-#endregion
-
-#region Kernel32
-
-internal static class Kernel32
+internal static class Gdi32
 {
-    private const string DllName = "kernel32.dll";
+    [DllImport("gdi32.dll")]
+    internal static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
 
-    /// <summary>获取模块句柄。</summary>
-    [DllImport(DllName, CharSet = CharSet.Unicode)]
-    internal static extern IntPtr GetModuleHandleW(string? lpModuleName);
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteObject(IntPtr value);
 }
 
 #endregion

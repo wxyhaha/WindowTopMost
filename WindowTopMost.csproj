@@ -8,6 +8,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>WindowTopMost</AssemblyName>
     <RootNamespace>WindowTopMost</RootNamespace>
+    <Version>1.1.1</Version>
+    <Description>轻量级 Windows 窗口置顶工具</Description>
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- 发布配置：单文件自包含，双击即用 -->
@@ -20,9 +23,12 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Update="config.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+    <Compile Remove="tests/**/*.cs" />
+    <InternalsVisibleTo Include="WindowTopMost.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
   </ItemGroup>
 
 </Project>

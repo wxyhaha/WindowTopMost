@@ -1,458 +1,347 @@
-using System.Threading;
+using System.Text;
 using WindowTopMost.Forms;
 using WindowTopMost.Managers;
 using WindowTopMost.NativeMethods;
 
 namespace WindowTopMost;
 
-/// <summary>
-/// 主应用程序上下文。
-/// 组合所有 Manager，协调各模块的交互。
-/// </summary>
 internal sealed class AppContext : ApplicationContext
 {
-    // ---- 核心组件 ----
-    private readonly HiddenWindow _hiddenWindow;
-    private readonly ConfigManager _configManager;
-    private readonly HotkeyManager _hotkeyManager;
-    private readonly TopMostManager _topMostManager;
-    private readonly BorderOverlayManager _borderOverlayManager;
-    private readonly TrayManager _trayManager;
-    private readonly StartupManager _startupManager;
-    private readonly ToastManager _toastManager;
+    private const long UnconfirmedTimeoutMs = 5000;
+    private static readonly HashSet<string> ExcludedShellClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "TaskListThumbnailWnd",
+    };
 
-    // ---- UI 线程同步上下文 ----
-    private readonly SynchronizationContext _uiContext;
-
-    // ---- WinEvent 钩子 ----
-    private readonly List<IntPtr> _eventHooks = new();
-    // 分别保存各事件委托，防止 GC 回收
-    private WinEventDelegate? _locationDelegate;
-    private WinEventDelegate? _destroyDelegate;
-    private WinEventDelegate? _hideDelegate;
-    private WinEventDelegate? _moveSizeStartDelegate;
-    private WinEventDelegate? _moveSizeEndDelegate;
-
-    // ---- 位置同步定时器（兜底机制，300ms） ----
-    private readonly System.Windows.Forms.Timer _positionSyncTimer;
-
-    // ---- 配置快照 ----
+    private readonly HiddenWindow _hiddenWindow = new();
+    private readonly ConfigManager _configManager = new();
+    private readonly TopMostManager _topMostManager = new();
+    private readonly BorderOverlayManager _borders = new();
+    private readonly ToastManager _toast = new();
+    private readonly StartupManager _startup = new();
+    private readonly System.Windows.Forms.Timer _syncTimer = new() { Interval = 300 };
+    private readonly System.Windows.Forms.Timer _motionTimer = new() { Interval = BorderMotionTracker.FrameInterval };
+    private readonly BorderMotionTracker _motion = new();
+    private readonly List<IntPtr> _hooks = new();
+    private readonly HashSet<IntPtr> _updating = new();
+    private readonly HashSet<IntPtr> _pendingOperations = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly HotkeyManager _hotkeys;
+    private readonly TrayManager _tray;
+    private readonly WinEventDelegate _eventCallback;
     private Config _config;
-
-    // ---- 退出标志 ----
-    private volatile bool _isExiting;
-
-    // ---- 拖拽标志（保留供拖拽期间优化使用） ----
-#pragma warning disable CS0414
-    private volatile bool _isDragging;
-#pragma warning restore CS0414
+    private bool _disposed;
+    private bool _cancellingAll;
+    private bool _editingHotkey;
 
     public AppContext()
     {
-        // 捕获 UI 线程的同步上下文
-        _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
-
-        // 1. 读取配置
-        _configManager = new ConfigManager();
+        _hotkeys = new HotkeyManager(_hiddenWindow.Handle);
+        _tray = new TrayManager();
+        _eventCallback = OnWindowEvent;
         _config = _configManager.Load();
-
-        // 2. 创建隐藏窗口作为消息泵
-        _hiddenWindow = new HiddenWindow();
-
-        // 3. 初始化各管理器
-        _topMostManager = new TopMostManager();
-        _borderOverlayManager = new BorderOverlayManager();
-        _hotkeyManager = new HotkeyManager(_hiddenWindow.Handle);
-        _toastManager = new ToastManager();
-        _trayManager = new TrayManager();
-        _startupManager = new StartupManager();
-
-        // 4. 连接事件
-        WireEvents();
-
-        // 5. 注册全局快捷键
-        RegisterHotkeyFromConfig();
-
-        // 6. 安装 WinEventHook（实时跟踪窗口移动/关闭）
-        InstallWinEventHooks();
-
-        // 7. 创建位置同步定时器（兜底）
-        _positionSyncTimer = new System.Windows.Forms.Timer
-        {
-            Interval = 100, // 100ms 检查一次（轻量级兜底）
-        };
-        _positionSyncTimer.Tick += OnPositionSyncTick;
-        _positionSyncTimer.Start();
-
-        // 8. 同步开机启动状态到托盘菜单
-        _trayManager.SetAutoStartupChecked(_config.AutoStartup);
-
-        // 9. 显示托盘图标
-        _trayManager.Show();
-
-        // 10. 程序退出时清理
-        Application.ApplicationExit += OnApplicationExit;
-    }
-
-    /// <summary>
-    /// 连接各组件之间的事件。
-    /// </summary>
-    private void WireEvents()
-    {
-        _hiddenWindow.HotkeyPressed += OnHotkeyPressed;
-
-        _trayManager.ModifyHotkeyClicked += OnModifyHotkeyClicked;
-        _trayManager.ToggleAutoStartupClicked += OnToggleAutoStartupClicked;
-        _trayManager.CancelAllClicked += OnCancelAllClicked;
-        _trayManager.ExitClicked += OnExitClicked;
-
-        _hotkeyManager.RegisterFailed += (msg) =>
-        {
-            _toastManager.Show("快捷键注册失败", msg, ToastType.Warning);
-        };
-    }
-
-    // ================================================================
-    // WinEventHook 实现
-    // ================================================================
-
-    /// <summary>
-    /// 安装三个独立的 WinEventHook，分别跟踪窗口移动、销毁和隐藏。
-    /// 使用 WINEVENT_OUTOFCONTEXT 标志，回调在 UI 线程消息泵中执行。
-    /// 每个钩子使用独立的委托实例防止 GC 回收。
-    /// </summary>
-    private void InstallWinEventHooks()
-    {
-        // 钩子 1：窗口位置变化（移动/缩放/最大化/还原）
-        _locationDelegate = OnWindowLocationChanged;
-        var hook1 = User32.SetWinEventHook(
-            WinEvent.EVENT_OBJECT_LOCATIONCHANGE,
-            WinEvent.EVENT_OBJECT_LOCATIONCHANGE,
-            IntPtr.Zero, _locationDelegate,
-            0, 0,
-            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
-        _eventHooks.Add(hook1);
-
-        // 钩子 2：窗口销毁
-        _destroyDelegate = OnWindowDestroyed;
-        var hook2 = User32.SetWinEventHook(
-            WinEvent.EVENT_OBJECT_DESTROY,
-            WinEvent.EVENT_OBJECT_DESTROY,
-            IntPtr.Zero, _destroyDelegate,
-            0, 0,
-            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
-        _eventHooks.Add(hook2);
-
-        // 钩子 3：窗口隐藏（最小化或关闭时可能先隐藏）
-        _hideDelegate = OnWindowHidden;
-        var hook3 = User32.SetWinEventHook(
-            WinEvent.EVENT_OBJECT_HIDE,
-            WinEvent.EVENT_OBJECT_HIDE,
-            IntPtr.Zero, _hideDelegate,
-            0, 0,
-            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
-        _eventHooks.Add(hook3);
-
-        // 钩子 4：拖拽开始（优化：可在此期间提高同步频率）
-        _moveSizeStartDelegate = OnMoveSizeStart;
-        var hook4 = User32.SetWinEventHook(
-            WinEvent.EVENT_SYSTEM_MOVESIZESTART,
-            WinEvent.EVENT_SYSTEM_MOVESIZESTART,
-            IntPtr.Zero, _moveSizeStartDelegate,
-            0, 0,
-            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
-        _eventHooks.Add(hook4);
-
-        // 钩子 5：拖拽结束（执行最终位置同步）
-        _moveSizeEndDelegate = OnMoveSizeEnd;
-        var hook5 = User32.SetWinEventHook(
-            WinEvent.EVENT_SYSTEM_MOVESIZEEND,
-            WinEvent.EVENT_SYSTEM_MOVESIZEEND,
-            IntPtr.Zero, _moveSizeEndDelegate,
-            0, 0,
-            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
-        _eventHooks.Add(hook5);
-    }
-
-    /// <summary>
-    /// 窗口位置变化回调。
-    /// 条件放宽：只检查 idObject == OBJID_WINDOW，不检查 idChild，
-    /// 因为某些窗口移动时 idChild 可能不是 CHILDID_SELF。
-    /// </summary>
-    private void OnWindowLocationChanged(
-        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        // 只关心顶级窗口级别的事件
-        if (idObject != WinEvent.OBJID_WINDOW)
-            return;
-        if (hwnd == IntPtr.Zero || !_topMostManager.IsPinned(hwnd))
-            return;
-
-        // 更新边框位置（在 UI 线程上同步执行）
-        _borderOverlayManager.UpdatePosition(hwnd);
-    }
-
-    /// <summary>
-    /// 窗口销毁回调。
-    /// </summary>
-    private void OnWindowDestroyed(
-        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        if (idObject != WinEvent.OBJID_WINDOW || idChild != WinEvent.CHILDID_SELF)
-            return;
-        if (hwnd == IntPtr.Zero || !_topMostManager.IsPinned(hwnd))
-            return;
-
-        _uiContext.Post(_ =>
-        {
-            if (_isExiting) return;
-            var title = _topMostManager.GetWindowTitle(hwnd);
-            _topMostManager.RemoveTopMost(hwnd);
-            _borderOverlayManager.RemoveBorder(hwnd);
-            if (title != null)
-                _toastManager.Show("已取消置顶", title, ToastType.Unpin);
-        }, null);
-    }
-
-    /// <summary>
-    /// 窗口隐藏回调。
-    /// </summary>
-    private void OnWindowHidden(
-        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        if (idObject != WinEvent.OBJID_WINDOW || idChild != WinEvent.CHILDID_SELF)
-            return;
-        if (hwnd == IntPtr.Zero || !_topMostManager.IsPinned(hwnd))
-            return;
-
-        _uiContext.Post(_ =>
-        {
-            if (_isExiting) return;
-            var title = _topMostManager.GetWindowTitle(hwnd);
-            _topMostManager.RemoveTopMost(hwnd);
-            _borderOverlayManager.RemoveBorder(hwnd);
-            if (title != null)
-                _toastManager.Show("已取消置顶", title, ToastType.Unpin);
-        }, null);
-    }
-
-    // ================================================================
-    // 拖拽感知
-    // ================================================================
-
-    /// <summary>
-    /// 窗口拖拽开始。
-    /// 设置标记，位置同步定时器可利用此标记提高同步频率。
-    /// </summary>
-    private void OnMoveSizeStart(
-        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        if (!_topMostManager.IsPinned(hwnd))
-            return;
-
-        _isDragging = true;
-    }
-
-    /// <summary>
-    /// 窗口拖拽结束。
-    /// 清除标记，并执行最终位置同步以确保边框精确定位。
-    /// </summary>
-    private void OnMoveSizeEnd(
-        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
-        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
-    {
-        if (!_topMostManager.IsPinned(hwnd))
-            return;
-
-        _isDragging = false;
-
-        // 最终位置同步
-        _borderOverlayManager.UpdatePosition(hwnd);
-    }
-
-    // ================================================================
-    // 位置同步定时器（兜底）
-    // ================================================================
-
-    /// <summary>
-    /// 每 100ms 同步一次所有置顶窗口的边框位置。
-    /// 纯 O(n) 操作，n = 置顶窗口数量（通常 1-5 个），CPU 影响可以忽略。
-    /// 作为 WinEventHook 的兜底，确保不遗漏位置更新。
-    /// </summary>
-    private void OnPositionSyncTick(object? sender, EventArgs e)
-    {
-        if (_isExiting) return;
-
-        foreach (var kvp in _topMostManager.GetAllPinnedWindows())
-        {
-            var hwnd = kvp.Key;
-
-            // 检查窗口是否仍然有效
-            if (!User32.IsWindow(hwnd) || !User32.IsWindowVisible(hwnd))
-            {
-                // 窗口已关闭或隐藏，自动清理
-                _borderOverlayManager.RemoveBorder(hwnd);
-                _topMostManager.RemoveTopMost(hwnd);
-                continue;
-            }
-
-            // 同步边框位置
-            _borderOverlayManager.UpdatePosition(hwnd);
-        }
-    }
-
-    // ================================================================
-    // 快捷键处理
-    // ================================================================
-
-    private void OnHotkeyPressed(object? sender, EventArgs e)
-    {
         try
         {
-            var hwnd = User32.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero)
-                return;
+            _hiddenWindow.HotkeyPressed += OnHotkey;
+            _hiddenWindow.SessionEnding += OnSessionEnding;
+            _tray.ModifyHotkeyClicked += OnModifyHotkey;
+            _tray.ToggleAutoStartupClicked += OnToggleStartup;
+            _tray.CancelAllClicked += (_, _) => CancelAll();
+            _tray.ExitClicked += (_, _) => ExitThread();
+            _syncTimer.Tick += (_, _) => SyncAll();
+            _motionTimer.Tick += (_, _) => FollowMovingWindows();
+            _config.AutoStartup = _startup.IsEnabled();
+            _tray.SetAutoStartupChecked(_config.AutoStartup);
+            _tray.Show();
+            InstallHook(WinEvent.EVENT_OBJECT_DESTROY, WinEvent.EVENT_OBJECT_HIDE);
+            InstallHook(WinEvent.EVENT_OBJECT_LOCATIONCHANGE, WinEvent.EVENT_OBJECT_LOCATIONCHANGE);
+            InstallHook(WinEvent.EVENT_OBJECT_CLOAKED, WinEvent.EVENT_OBJECT_UNCLOAKED);
+            InstallHook(WinEvent.EVENT_SYSTEM_MINIMIZESTART, WinEvent.EVENT_SYSTEM_MINIMIZEEND);
+            InstallHook(WinEvent.EVENT_SYSTEM_FOREGROUND, WinEvent.EVENT_SYSTEM_FOREGROUND);
+            InstallHook(WinEvent.EVENT_SYSTEM_MOVESIZESTART, WinEvent.EVENT_SYSTEM_MOVESIZEEND);
+            if (!_hotkeys.TryChange(_config.Hotkey, _ => { }, out var error))
+                Warn("快捷键注册失败", error!);
+            else if (_configManager.LoadWarning != null)
+                Warn("配置提示", _configManager.LoadWarning);
+            Application.ApplicationExit += OnApplicationExit;
+        }
+        catch { Dispose(); throw; }
+    }
 
-            if (!User32.IsWindow(hwnd) || !User32.IsWindowVisible(hwnd))
-                return;
+    private void InstallHook(uint first, uint last)
+    {
+        var hook = User32.SetWinEventHook(first, last, IntPtr.Zero, _eventCallback, 0, 0,
+            WinEvent.WINEVENT_OUTOFCONTEXT | WinEvent.WINEVENT_SKIPOWNPROCESS);
+        if (hook == IntPtr.Zero) AppLog.Write($"窗口事件钩子安装失败：{first:X}，将使用定时同步。");
+        else _hooks.Add(hook);
+    }
 
-            if (_topMostManager.IsPinned(hwnd))
+    // OUTOFCONTEXT 回调由安装钩子的 UI 线程分发，不再 Post 到普通线程池上下文。
+    private void OnWindowEvent(IntPtr hook, uint kind, IntPtr hwnd, int objectId, int childId, uint thread, uint time)
+    {
+        if (_disposed) return;
+        try
+        {
+            if (kind == WinEvent.EVENT_SYSTEM_FOREGROUND) { SyncAll(); return; }
+            if (!_topMostManager.IsPinned(hwnd)) return;
+            if (kind >= WinEvent.EVENT_OBJECT_DESTROY && objectId != WinEvent.OBJID_WINDOW) return;
+            if (kind != WinEvent.EVENT_OBJECT_LOCATIONCHANGE && kind >= WinEvent.EVENT_OBJECT_DESTROY &&
+                childId != WinEvent.CHILDID_SELF) return;
+            if (kind == WinEvent.EVENT_OBJECT_DESTROY)
             {
-                var title = _topMostManager.GetWindowTitle(hwnd);
-                _topMostManager.RemoveTopMost(hwnd);
-                _borderOverlayManager.RemoveBorder(hwnd);
-                _toastManager.Show("已取消置顶", title ?? "", ToastType.Unpin);
+                // 即使正处于 SetWindowPos 的重入回调，也立即忘记已销毁的句柄。
+                Forget(hwnd);
+                return;
+            }
+            if (_pendingOperations.Contains(hwnd)) return;
+            if (kind is WinEvent.EVENT_OBJECT_LOCATIONCHANGE or WinEvent.EVENT_SYSTEM_MOVESIZESTART)
+            {
+                if (!_borders.HasBorder(hwnd)) SyncWindow(hwnd);
+                else _borders.UpdatePosition(hwnd, livePosition: true);
+                if (_borders.IsBorderVisible(hwnd))
+                {
+                    _motion.Touch(hwnd);
+                    _motionTimer.Start();
+                }
+                return;
+            }
+            if (kind == WinEvent.EVENT_SYSTEM_MOVESIZEEND)
+            {
+                _motion.Remove(hwnd);
+                _motionTimer.Enabled = _motion.Count > 0;
+                SyncWindow(hwnd); // 拖动结束后重新校准 DWM 可见边距。
+                return;
+            }
+            if (kind is WinEvent.EVENT_OBJECT_HIDE or WinEvent.EVENT_OBJECT_SHOW or
+                WinEvent.EVENT_OBJECT_CLOAKED or WinEvent.EVENT_OBJECT_UNCLOAKED or
+                WinEvent.EVENT_SYSTEM_MINIMIZESTART or WinEvent.EVENT_SYSTEM_MINIMIZEEND)
+            {
+                _motion.Remove(hwnd);
+                _motionTimer.Enabled = _motion.Count > 0;
+                SyncWindow(hwnd);
+            }
+        }
+        catch (Exception ex) { AppLog.Write("处理窗口事件失败", ex); }
+    }
+
+    private void SyncWindow(IntPtr hwnd)
+    {
+        if (_pendingOperations.Contains(hwnd) || !_updating.Add(hwnd)) return;
+        try
+        {
+            if (!_topMostManager.IsSameWindow(hwnd)) { Forget(hwnd); return; }
+            if (!_topMostManager.IsStillTopMost(hwnd))
+            {
+                if (_topMostManager.IsConfirmed(hwnd)) Forget(hwnd);
+                return;
+            }
+            _topMostManager.Confirm(hwnd);
+            if (!_borders.HasBorder(hwnd)) _borders.AddBorder(hwnd);
+            _borders.UpdatePosition(hwnd, livePosition: _motion.Contains(hwnd));
+        }
+        finally { _updating.Remove(hwnd); }
+    }
+
+    private void SyncAll()
+    {
+        if (_disposed) return;
+        foreach (var stale in _topMostManager.PruneStaleUnconfirmed(UnconfirmedTimeoutMs))
+            Forget(stale);
+        foreach (var hwnd in _topMostManager.Handles) SyncWindow(hwnd);
+        UpdateTimer();
+    }
+
+    private void Forget(IntPtr hwnd)
+    {
+        _motion.Remove(hwnd);
+        _motionTimer.Enabled = !_disposed && _motion.Count > 0;
+        _topMostManager.Forget(hwnd);
+        _borders.RemoveBorder(hwnd);
+        UpdateTimer();
+    }
+
+    private void UpdateTimer() => _syncTimer.Enabled = !_disposed && _topMostManager.Count > 0;
+
+    private void FollowMovingWindows()
+    {
+        if (_disposed) return;
+        foreach (var hwnd in _motion.ActiveWindows())
+        {
+            if (_pendingOperations.Contains(hwnd)) continue;
+            if (!_topMostManager.IsSameWindow(hwnd)) { Forget(hwnd); continue; }
+            _borders.UpdatePosition(hwnd, livePosition: true);
+        }
+        _motionTimer.Enabled = _motion.Count > 0;
+    }
+
+    private async void OnHotkey(int id)
+    {
+        if (_disposed || _editingHotkey || !_hotkeys.IsActiveId(id)) return;
+        var hwnd = User32.GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || !User32.IsWindowVisible(hwnd)) return;
+        User32.GetWindowThreadProcessId(hwnd, out uint process);
+        if (process == Environment.ProcessId) return;
+        if (!_topMostManager.IsPinned(hwnd) && IsSystemShellWindow(hwnd))
+        {
+            Warn("无法置顶系统窗口", "不支持置顶桌面或任务栏。");
+            return;
+        }
+        if (!_pendingOperations.Add(hwnd)) return;
+        try
+        {
+            string title = _topMostManager.GetWindowTitle(hwnd);
+            bool shouldUnpin = _topMostManager.IsPinned(hwnd) &&
+                (_topMostManager.IsConfirmed(hwnd) || _topMostManager.IsStillTopMost(hwnd));
+            if (shouldUnpin)
+            {
+                var result = await _topMostManager.UnpinAsync(hwnd, _lifetime.Token);
+                if (_disposed) return;
+                if (!result.Success) { Warn("取消置顶失败", result.Error!); return; }
+                _borders.RemoveBorder(hwnd);
+                _motion.Remove(hwnd);
+                _toast.Show("已恢复原窗口状态", title, ToastType.Unpin);
             }
             else
             {
-                var title = GetWindowTitle(hwnd);
-                _topMostManager.SetTopMost(hwnd);
-                _borderOverlayManager.AddBorder(hwnd);
-                _toastManager.Show("已置顶", title ?? "", ToastType.Pin);
+                var result = await _topMostManager.PinAsync(hwnd, _lifetime.Token);
+                if (_disposed) return;
+                if (!result.Success) { Warn("置顶失败", result.Error!); return; }
+                if (!_borders.AddBorder(hwnd)) Warn("已置顶，但边框创建失败", "详情见日志，稍后将自动重试。");
+                else _toast.Show("已置顶", title, ToastType.Pin);
             }
         }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Hotkey error: {ex.Message}");
-        }
+        catch (Exception ex) { AppLog.Write("切换置顶失败", ex); if (!_disposed) Warn("操作失败", ex.Message); }
+        finally { _pendingOperations.Remove(hwnd); if (!_disposed) UpdateTimer(); }
     }
 
-    private static string? GetWindowTitle(IntPtr hwnd)
+    private static bool IsSystemShellWindow(IntPtr hwnd)
     {
+        var className = new StringBuilder(128);
+        int length = User32.GetClassNameW(hwnd, className, className.Capacity);
+        return length > 0 && ExcludedShellClasses.Contains(className.ToString());
+    }
+
+    private void OnModifyHotkey(object? sender, EventArgs e)
+    {
+        if (_editingHotkey) return;
+        _editingHotkey = true;
+        string currentText = _hotkeys.Current?.ToString() ?? _config.Hotkey;
+        _hotkeys.Suspend();
         try
         {
-            int len = User32.GetWindowTextLengthW(hwnd);
-            if (len > 0)
+            using var form = new HotkeySettingForm(currentText, text =>
             {
-                var sb = new System.Text.StringBuilder(len + 1);
-                User32.GetWindowTextW(hwnd, sb, sb.Capacity);
-                return sb.ToString();
-            }
+                return _hotkeys.TryChange(text, canonical =>
+                {
+                    var updated = new Config { Hotkey = canonical, AutoStartup = _startup.IsEnabled() };
+                    _configManager.Save(updated);
+                    _config = updated;
+                }, out var error) ? null : error;
+            });
+            form.ShowDialog();
         }
-        catch { }
-        return null;
+        finally
+        {
+            _editingHotkey = false;
+            if (!_disposed && !_hotkeys.Resume(out var resumeError) && resumeError != null)
+                Warn("快捷键恢复失败", resumeError);
+        }
     }
 
-    private void RegisterHotkeyFromConfig()
+    private void OnToggleStartup(object? sender, EventArgs e)
     {
         try
         {
-            _hotkeyManager.Unregister();
-            _hotkeyManager.Register(_config.Hotkey);
-        }
-        catch (Exception ex)
-        {
-            _toastManager.Show("快捷键注册失败", ex.Message, ToastType.Warning);
-        }
-    }
-
-    // ================================================================
-    // 托盘菜单事件
-    // ================================================================
-
-    private void OnModifyHotkeyClicked(object? sender, EventArgs e)
-    {
-        using var form = new HotkeySettingForm(_config.Hotkey);
-        if (form.ShowDialog() == DialogResult.OK)
-        {
-            _config.Hotkey = form.SelectedHotkey;
+            if (_startup.IsEnabled()) _startup.Disable();
+            else _startup.Enable();
+            _config.AutoStartup = _startup.IsEnabled();
             _configManager.Save(_config);
-            RegisterHotkeyFromConfig();
         }
+        catch (Exception ex) { AppLog.Write("更新开机启动设置失败", ex); Warn("更新设置失败", ex.Message); }
+        finally { _tray.SetAutoStartupChecked(_startup.IsEnabled()); }
     }
 
-    private void OnToggleAutoStartupClicked(object? sender, EventArgs e)
+    private async void CancelAll()
     {
-        _config.AutoStartup = !_config.AutoStartup;
-        if (_config.AutoStartup)
-            _startupManager.Enable();
-        else
-            _startupManager.Disable();
-
-        _configManager.Save(_config);
-        _trayManager.SetAutoStartupChecked(_config.AutoStartup);
-    }
-
-    private void OnCancelAllClicked(object? sender, EventArgs e)
-    {
-        foreach (var kvp in _topMostManager.GetAllPinnedWindows())
+        if (_disposed || _cancellingAll) return;
+        _cancellingAll = true;
+        var targets = _topMostManager.Handles
+            .Where(hwnd => !_pendingOperations.Contains(hwnd) && _pendingOperations.Add(hwnd))
+            .ToArray();
+        if (targets.Length == 0)
         {
-            _borderOverlayManager.RemoveBorder(kvp.Key);
+            _cancellingAll = false;
+            if (_topMostManager.Count == 0) _toast.Show("已恢复所有窗口的原状态", "", ToastType.Unpin);
+            return;
         }
-        _topMostManager.ClearAll();
-        _toastManager.Show("已取消所有置顶", "", ToastType.Unpin);
-    }
-
-    private void OnExitClicked(object? sender, EventArgs e)
-    {
-        Application.Exit();
-    }
-
-    // ================================================================
-    // 程序退出清理
-    // ================================================================
-
-    private void OnApplicationExit(object? sender, EventArgs e)
-    {
-        if (_isExiting) return;
-        _isExiting = true;
-
-        // 停止定时器
-        _positionSyncTimer.Stop();
-        _positionSyncTimer.Dispose();
-
-        // 恢复所有窗口为非置顶
-        _topMostManager.ClearAll();
-
-        // 销毁所有边框窗口
-        _borderOverlayManager.RemoveAll();
-
-        // 注销全局快捷键
-        _hotkeyManager.Unregister();
-
-        // 卸载所有 WinEvent 钩子
-        foreach (var hook in _eventHooks)
+        try
         {
-            if (hook != IntPtr.Zero)
-                User32.UnhookWinEvent(hook);
+            var tasks = targets.Select(async hwnd =>
+            {
+                var result = await _topMostManager.UnpinAsync(hwnd, _lifetime.Token);
+                if (_disposed) return;
+                if (result.Success) { _borders.RemoveBorder(hwnd); _motion.Remove(hwnd); }
+            }).ToArray();
+            await Task.WhenAll(tasks);
+            if (_disposed) return;
+            if (_topMostManager.Count > 0) Warn("部分窗口恢复失败", "未成功的窗口仍保留记录，请重试。");
+            else _toast.Show("已恢复所有窗口的原状态", "", ToastType.Unpin);
         }
-        _eventHooks.Clear();
+        catch (Exception ex) { AppLog.Write("恢复窗口失败", ex); if (!_disposed) Warn("恢复失败", ex.Message); }
+        finally
+        {
+            foreach (var hwnd in targets) _pendingOperations.Remove(hwnd);
+            _cancellingAll = false;
+            if (!_disposed) UpdateTimer();
+        }
+    }
 
-        // 释放委托引用
-        _locationDelegate = null;
-        _destroyDelegate = null;
-        _hideDelegate = null;
-        _moveSizeStartDelegate = null;
-        _moveSizeEndDelegate = null;
+    private void Warn(string title, string message) => _toast.Show(title, message, ToastType.Warning);
+    private void OnApplicationExit(object? sender, EventArgs e) => Dispose();
+    private void OnSessionEnding() => Dispose();
 
-        // 清理托盘
-        _trayManager.Dispose();
+    protected override void ExitThreadCore()
+    {
+        Dispose();
+        base.ExitThreadCore();
+    }
 
-        // 销毁隐藏窗口
-        _hiddenWindow.Dispose();
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_disposed)
+        {
+            _disposed = true;
+            _lifetime.Cancel();
+            Application.ApplicationExit -= OnApplicationExit;
+            _hiddenWindow.SessionEnding -= OnSessionEnding;
+            _syncTimer.Dispose();
+            _motionTimer.Dispose();
+            foreach (var hook in _hooks) User32.UnhookWinEvent(hook);
+            _hooks.Clear();
+            Cleanup("还原置顶窗口", () =>
+            {
+                int failed = _topMostManager.ClearAll();
+                if (failed > 0) AppLog.Write($"退出时有 {failed} 个窗口未在退出前确认还原。");
+            });
+            Cleanup("边框", _borders.RemoveAll);
+            Cleanup("快捷键", _hotkeys.Dispose);
+            Cleanup("通知", _toast.Dispose);
+            Cleanup("托盘", _tray.Dispose);
+            Cleanup("消息窗口", _hiddenWindow.Dispose);
+            _lifetime.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    private static void Cleanup(string name, Action action)
+    {
+        try { action(); }
+        catch (Exception ex) { AppLog.Write($"清理{name}失败", ex); }
     }
 }

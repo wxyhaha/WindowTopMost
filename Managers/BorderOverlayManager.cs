@@ -2,131 +2,54 @@ using WindowTopMost.Forms;
 
 namespace WindowTopMost.Managers;
 
-/// <summary>
-/// 蓝色边框覆盖层管理器。
-/// 维护 HWND → BorderOverlayForm 的映射，负责创建、更新、销毁边框。
-/// </summary>
-internal class BorderOverlayManager
+/// <summary>所有覆盖层均由应用 UI 线程创建、更新和销毁。</summary>
+internal sealed class BorderOverlayManager
 {
-    /// <summary>
-    /// 目标窗口 → 边框窗口 的映射。需线程安全访问。
-    /// </summary>
-    private readonly Dictionary<IntPtr, BorderOverlayForm> _overlays = new();
+    private readonly Dictionary<IntPtr, BorderOverlayWindow> _overlays = new();
+    private readonly HashSet<IntPtr> _reportedFailures = new();
 
-    /// <summary>
-    /// 为目标窗口创建并显示蓝色边框。
-    /// </summary>
-    public void AddBorder(IntPtr targetHwnd)
+    public bool AddBorder(IntPtr target)
     {
-        if (targetHwnd == IntPtr.Zero)
-            return;
-
-        // 已存在则跳过
-        if (HasBorder(targetHwnd))
-            return;
-
+        if (target == IntPtr.Zero) return false;
+        if (HasBorder(target)) return true;
         try
         {
-            var overlay = BorderOverlayForm.Create(targetHwnd);
-            lock (_overlays)
-            {
-                _overlays[targetHwnd] = overlay;
-            }
+            _overlays[target] = BorderOverlayWindow.Create(target);
+            _reportedFailures.Remove(target);
+            return true;
         }
-        catch
-        {
-            // 创建失败静默处理
-        }
+        catch (Exception ex) { Report(target, ex); return false; }
     }
 
-    /// <summary>
-    /// 移除目标窗口的蓝色边框。
-    /// </summary>
-    public void RemoveBorder(IntPtr targetHwnd)
+    public bool HasBorder(IntPtr target) => _overlays.TryGetValue(target, out var form) && !form.IsDisposed;
+
+    public bool IsBorderVisible(IntPtr target) => _overlays.TryGetValue(target, out var form) && !form.IsDisposed && form.Visible;
+
+    public void UpdatePosition(IntPtr target, bool livePosition = false)
     {
-        BorderOverlayForm? overlay;
-        lock (_overlays)
-        {
-            if (!_overlays.TryGetValue(targetHwnd, out overlay))
-                return;
-            _overlays.Remove(targetHwnd);
-        }
-
-        try
-        {
-            overlay?.Close();
-            overlay?.Dispose();
-        }
-        catch
-        {
-            // 关闭失败静默处理
-        }
+        if (!_overlays.TryGetValue(target, out var form)) return;
+        if (form.IsDisposed) { _overlays.Remove(target); return; }
+        try { form.FollowTarget(livePosition); _reportedFailures.Remove(target); }
+        catch (Exception ex) { Report(target, ex); }
     }
 
-    /// <summary>
-    /// 更新目标窗口的边框位置（窗口移动/缩放时调用）。
-    /// </summary>
-    public void UpdatePosition(IntPtr targetHwnd)
+    public void RemoveBorder(IntPtr target)
     {
-        BorderOverlayForm? overlay;
-        lock (_overlays)
-        {
-            if (!_overlays.TryGetValue(targetHwnd, out overlay))
-                return;
-        }
-
-        try
-        {
-            if (overlay != null && !overlay.IsDisposed)
-            {
-                overlay.FollowTarget();
-            }
-            else
-            {
-                // 覆盖层已销毁，清理记录
-                lock (_overlays)
-                {
-                    _overlays.Remove(targetHwnd);
-                }
-            }
-        }
-        catch
-        {
-            // 更新失败静默处理
-        }
+        _reportedFailures.Remove(target);
+        if (!_overlays.Remove(target, out var form)) return;
+        try { form.Dispose(); }
+        catch (Exception ex) { AppLog.Write("释放边框失败", ex); }
     }
 
-    /// <summary>
-    /// 销毁所有边框覆盖层。
-    /// </summary>
     public void RemoveAll()
     {
-        List<BorderOverlayForm> overlays;
-        lock (_overlays)
-        {
-            overlays = new List<BorderOverlayForm>(_overlays.Values);
-            _overlays.Clear();
-        }
-
-        foreach (var overlay in overlays)
-        {
-            try
-            {
-                overlay.Close();
-                overlay.Dispose();
-            }
-            catch { }
-        }
+        foreach (var target in _overlays.Keys.ToArray()) RemoveBorder(target);
+        _reportedFailures.Clear();
     }
 
-    /// <summary>
-    /// 检查目标窗口是否已有边框。
-    /// </summary>
-    public bool HasBorder(IntPtr targetHwnd)
+    private void Report(IntPtr target, Exception ex)
     {
-        lock (_overlays)
-        {
-            return _overlays.ContainsKey(targetHwnd);
-        }
+        if (_reportedFailures.Add(target)) AppLog.Write("更新窗口边框失败", ex);
     }
 }
+

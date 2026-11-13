@@ -7,6 +7,7 @@ namespace WindowTopMost.Managers;
 internal class TrayManager : IDisposable
 {
     private readonly NotifyIcon _trayIcon;
+    private readonly Icon _icon;
     private readonly ContextMenuStrip _contextMenu;
     private readonly ToolStripMenuItem _modifyHotkeyItem;
     private readonly ToolStripMenuItem _autoStartupItem;
@@ -57,7 +58,8 @@ internal class TrayManager : IDisposable
         };
 
         // 使用自定义推针图标
-        _trayIcon.Icon = IconHelper.CreateAppIcon();
+        _icon = IconHelper.CreateAppIcon();
+        _trayIcon.Icon = _icon;
     }
 
     /// <summary>
@@ -74,7 +76,7 @@ internal class TrayManager : IDisposable
     public void SetAutoStartupChecked(bool enabled)
     {
         _autoStartupItem.Checked = enabled;
-        _autoStartupItem.Text = enabled ? "✓ 开机启动" : "开机启动";
+        _autoStartupItem.Text = "开机启动";
     }
 
     /// <summary>
@@ -87,6 +89,7 @@ internal class TrayManager : IDisposable
             _disposed = true;
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
+            _icon.Dispose();
             _contextMenu.Dispose();
         }
     }

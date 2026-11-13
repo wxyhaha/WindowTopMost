@@ -135,6 +135,7 @@ internal static class IconHelper
         bw.Flush();
         ms.Position = 0;
 
-        return new Icon(ms);
+        using var icon = new Icon(ms);
+        return (Icon)icon.Clone();
     }
 }

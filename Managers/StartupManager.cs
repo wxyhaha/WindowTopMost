@@ -24,11 +24,24 @@ internal class StartupManager
         Path.Combine(StartupFolder, ShortcutName);
 
     /// <summary>
-    /// 检查开机启动是否已启用（快捷方式是否存在）。
+    /// 检查开机启动是否已启用（快捷方式存在且指向当前程序路径）。
     /// </summary>
     public bool IsEnabled()
     {
-        return File.Exists(ShortcutPath);
+        if (!File.Exists(ShortcutPath)) return false;
+        string? currentPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(currentPath)) return true;
+        try
+        {
+            string? targetPath = ReadShortcutTarget(ShortcutPath);
+            return string.IsNullOrEmpty(targetPath) ||
+                string.Equals(Path.GetFullPath(targetPath), Path.GetFullPath(currentPath), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            // WScript.Shell 不可用或快捷方式读取异常时退化为文件存在性检查
+            return true;
+        }
     }
 
     /// <summary>
@@ -36,9 +49,6 @@ internal class StartupManager
     /// </summary>
     public void Enable()
     {
-        if (IsEnabled())
-            return;
-
         try
         {
             CreateShortcut(ShortcutPath, Environment.ProcessPath,
@@ -46,7 +56,8 @@ internal class StartupManager
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Failed to enable startup: {ex.Message}");
+            AppLog.Write("启用开机启动失败", ex);
+            throw;
         }
     }
 
@@ -62,9 +73,15 @@ internal class StartupManager
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Failed to disable startup: {ex.Message}");
+            AppLog.Write("禁用开机启动失败", ex);
+            throw;
         }
     }
+
+    private static string? ReadShortcutTarget(string shortcutPath) =>
+        WithWshShortcut(shortcutPath, (shortcut, type) =>
+            type.InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty,
+                null, shortcut, null) as string);
 
     /// <summary>
     /// 通过 WScript.Shell COM 创建快捷方式。
@@ -73,36 +90,14 @@ internal class StartupManager
         string? workingDirectory, string? description)
     {
         if (targetPath == null)
-            return;
+            throw new InvalidOperationException("无法确定程序路径");
 
-        // 使用 WScript.Shell COM 创建快捷方式
-        Type? shellType = null;
-        object? shell = null;
-        object? shortcut = null;
-
-        try
+        WithWshShortcut<object?>(shortcutPath, (shortcut, shortcutType) =>
         {
-            shellType = Type.GetTypeFromProgID("WScript.Shell")
-                ?? throw new InvalidOperationException("无法创建 WScript.Shell 实例");
-
-            shell = Activator.CreateInstance(shellType);
-
-            // 调用 CreateShortcut 方法
-            shortcut = shellType.InvokeMember("CreateShortcut",
-                System.Reflection.BindingFlags.InvokeMethod,
-                null, shell, new object[] { shortcutPath });
-
-            if (shortcut == null)
-                throw new InvalidOperationException("CreateShortcut 返回 null");
-
-            var shortcutType = shortcut.GetType();
-
-            // 设置 TargetPath
             shortcutType.InvokeMember("TargetPath",
                 System.Reflection.BindingFlags.SetProperty,
                 null, shortcut, new object?[] { targetPath });
 
-            // 设置 WorkingDirectory
             if (workingDirectory != null)
             {
                 shortcutType.InvokeMember("WorkingDirectory",
@@ -110,7 +105,6 @@ internal class StartupManager
                     null, shortcut, new object?[] { workingDirectory });
             }
 
-            // 设置 Description
             if (description != null)
             {
                 shortcutType.InvokeMember("Description",
@@ -118,10 +112,29 @@ internal class StartupManager
                     null, shortcut, new object?[] { description });
             }
 
-            // 保存
             shortcutType.InvokeMember("Save",
                 System.Reflection.BindingFlags.InvokeMethod,
                 null, shortcut, Array.Empty<object>());
+            return null;
+        });
+    }
+
+    private static T WithWshShortcut<T>(string shortcutPath, Func<object, Type, T> action)
+    {
+        object? shell = null;
+        object? shortcut = null;
+        try
+        {
+            var shellType = Type.GetTypeFromProgID("WScript.Shell")
+                ?? throw new InvalidOperationException("无法创建 WScript.Shell 实例");
+
+            shell = Activator.CreateInstance(shellType);
+            shortcut = shellType.InvokeMember("CreateShortcut",
+                System.Reflection.BindingFlags.InvokeMethod,
+                null, shell, new object[] { shortcutPath })
+                ?? throw new InvalidOperationException("CreateShortcut 返回 null");
+
+            return action(shortcut, shortcut.GetType());
         }
         finally
         {

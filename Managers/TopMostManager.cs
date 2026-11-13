@@ -1,181 +1,182 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
 using WindowTopMost.NativeMethods;
 
 namespace WindowTopMost.Managers;
 
-/// <summary>
-/// 已置顶窗口的信息。
-/// </summary>
-internal class PinnedWindowInfo
+internal readonly record struct WindowIdentity(uint ProcessId, uint ThreadId);
+internal sealed record PinnedWindowInfo(WindowIdentity Identity, bool OriginallyTopMost, bool Confirmed = false, long CreatedTick = 0);
+internal readonly record struct WindowOperation(bool Success, string? Error)
 {
-    public IntPtr Hwnd { get; init; }
-    public string? Title { get; set; }
+    public static WindowOperation Ok => new(true, null);
+    public static WindowOperation Failed(string message) { AppLog.Write(message); return new(false, message); }
 }
 
-/// <summary>
-/// 置顶管理器。
-/// 维护所有已置顶窗口的 HashSet，负责置顶/取消置顶操作。
-/// 不直接操作 UI，由外部协调 BorderOverlay 和 Toast。
-/// </summary>
-internal class TopMostManager
+internal interface IWindowApi
 {
-    /// <summary>
-    /// 已置顶窗口字典。Key = HWND。
-    /// </summary>
-    private readonly Dictionary<IntPtr, PinnedWindowInfo> _pinnedWindows = new();
+    WindowIdentity? GetIdentity(IntPtr hwnd);
+    bool IsTopMost(IntPtr hwnd);
+    bool SetTopMost(IntPtr hwnd, bool value, out int error);
+    string GetTitle(IntPtr hwnd);
+}
 
-    /// <summary>
-    /// 获取所有已置顶窗口的快照。
-    /// </summary>
-    public IReadOnlyDictionary<IntPtr, PinnedWindowInfo> GetAllPinnedWindows()
+internal sealed class Win32WindowApi : IWindowApi
+{
+    public WindowIdentity? GetIdentity(IntPtr hwnd)
     {
-        // 返回快照，防止迭代时被修改
-        lock (_pinnedWindows)
-        {
-            return new Dictionary<IntPtr, PinnedWindowInfo>(_pinnedWindows);
-        }
+        if (hwnd == IntPtr.Zero || !User32.IsWindow(hwnd)) return null;
+        uint thread = User32.GetWindowThreadProcessId(hwnd, out uint process);
+        return thread == 0 ? null : new WindowIdentity(process, thread);
     }
-
-    /// <summary>
-    /// 判断指定窗口是否已置顶。
-    /// </summary>
-    public bool IsPinned(IntPtr hwnd)
+    public bool IsTopMost(IntPtr hwnd) =>
+        (User32.GetWindowLongPtrW(hwnd, User32.GWL_EXSTYLE).ToInt64() & (long)ExtendedWindowStyles.WS_EX_TOPMOST) != 0;
+    public bool SetTopMost(IntPtr hwnd, bool value, out int error)
     {
-        lock (_pinnedWindows)
-        {
-            return _pinnedWindows.ContainsKey(hwnd);
-        }
+        bool result = User32.SetWindowPos(hwnd, value ? HWND.TOPMOST : HWND.NOTOPMOST, 0, 0, 0, 0,
+            SetWindowPosFlags.SWP_NOMOVE | SetWindowPosFlags.SWP_NOSIZE | SetWindowPosFlags.SWP_NOACTIVATE |
+            SetWindowPosFlags.SWP_ASYNCWINDOWPOS);
+        error = result ? 0 : Marshal.GetLastWin32Error();
+        return result;
     }
-
-    /// <summary>
-    /// 将窗口设置为置顶状态。
-    /// 通过 Win32 SetWindowPos 的 HWND_TOPMOST 实现，不修改其他窗口 Z-Order。
-    /// </summary>
-    public void SetTopMost(IntPtr hwnd)
+    public string GetTitle(IntPtr hwnd)
     {
-        if (hwnd == IntPtr.Zero)
-            return;
+        var text = new StringBuilder(512);
+        User32.GetWindowTextW(hwnd, text, text.Capacity);
+        return text.ToString();
+    }
+}
 
-        // 设置窗口为 TopMost
-        User32.SetWindowPos(
-            hwnd,
-            HWND.TOPMOST,
-            0, 0, 0, 0,
-            SetWindowPosFlags.SWP_NOMOVE | SetWindowPosFlags.SWP_NOSIZE |
-            SetWindowPosFlags.SWP_NOACTIVATE | SetWindowPosFlags.SWP_ASYNCWINDOWPOS);
+/// <summary>由 UI 线程独占；销毁时仅忘记句柄，不向已销毁窗口发送操作。</summary>
+internal sealed class TopMostManager
+{
+    private readonly Dictionary<IntPtr, PinnedWindowInfo> _windows = new();
+    private readonly IWindowApi _api;
+    private readonly Func<long> _clock;
+    public TopMostManager(IWindowApi? api = null, Func<long>? clock = null)
+    {
+        _api = api ?? new Win32WindowApi();
+        _clock = clock ?? (() => Environment.TickCount64);
+    }
+    public int Count => _windows.Count;
+    public IntPtr[] Handles => _windows.Keys.ToArray();
+    public bool IsPinned(IntPtr hwnd) => _windows.ContainsKey(hwnd);
+    public bool IsSameWindow(IntPtr hwnd) => _windows.TryGetValue(hwnd, out var info) && _api.GetIdentity(hwnd) == info.Identity;
+    public bool IsStillTopMost(IntPtr hwnd) => IsSameWindow(hwnd) && _api.IsTopMost(hwnd);
+    public bool IsConfirmed(IntPtr hwnd) => _windows.TryGetValue(hwnd, out var info) && info.Confirmed;
+    public void Confirm(IntPtr hwnd)
+    {
+        if (_windows.TryGetValue(hwnd, out var info)) _windows[hwnd] = info with { Confirmed = true };
+    }
+    public string GetWindowTitle(IntPtr hwnd) => _api.GetTitle(hwnd);
+    public void Forget(IntPtr hwnd) => _windows.Remove(hwnd);
 
-        // 记录
-        lock (_pinnedWindows)
+    public IntPtr[] PruneStaleUnconfirmed(long maxAgeMs)
+    {
+        long now = _clock();
+        var removed = new List<IntPtr>();
+        foreach (var (hwnd, info) in _windows.ToArray())
         {
-            if (!_pinnedWindows.ContainsKey(hwnd))
+            if (info.Confirmed) continue;
+            if (_api.GetIdentity(hwnd) != info.Identity || (!_api.IsTopMost(hwnd) && now - info.CreatedTick >= maxAgeMs))
             {
-                _pinnedWindows[hwnd] = new PinnedWindowInfo
-                {
-                    Hwnd = hwnd,
-                    Title = GetWindowTitleSafe(hwnd),
-                };
+                _windows.Remove(hwnd);
+                removed.Add(hwnd);
             }
         }
+        return removed.ToArray();
     }
 
-    /// <summary>
-    /// 取消窗口置顶状态。
-    /// </summary>
-    public void RemoveTopMost(IntPtr hwnd)
+    public async Task<WindowOperation> PinAsync(IntPtr hwnd, CancellationToken cancellation = default)
     {
-        if (hwnd == IntPtr.Zero)
-            return;
-
-        // 设为非 TopMost（仅在确实置顶过的前提下调用，避免影响其他窗口）
-        User32.SetWindowPos(
-            hwnd,
-            HWND.NOTOPMOST,
-            0, 0, 0, 0,
-            SetWindowPosFlags.SWP_NOMOVE | SetWindowPosFlags.SWP_NOSIZE |
-            SetWindowPosFlags.SWP_NOACTIVATE | SetWindowPosFlags.SWP_ASYNCWINDOWPOS);
-
-        // 移除记录
-        lock (_pinnedWindows)
+        var identity = _api.GetIdentity(hwnd);
+        if (identity == null) return WindowOperation.Failed("目标窗口已关闭。");
+        bool hasSame = _windows.TryGetValue(hwnd, out var existing) && existing.Identity == identity.Value;
+        if (hasSame && (existing!.Confirmed || _api.IsTopMost(hwnd)))
         {
-            _pinnedWindows.Remove(hwnd);
+            Confirm(hwnd);
+            return WindowOperation.Ok;
         }
+        if (!hasSame) _windows.Remove(hwnd);
+        bool original = hasSame ? existing!.OriginallyTopMost : _api.IsTopMost(hwnd);
+        // 请求被接受后即保留清理记录，退出或取消时仍能恢复原状态。
+        var result = Request(hwnd, identity.Value, true);
+        if (!result.Success)
+        {
+            if (hasSame) Forget(hwnd);
+            return result;
+        }
+        _windows[hwnd] = new(identity.Value, original, false, _clock());
+        result = await VerifyAsync(hwnd, identity.Value, true, cancellation);
+        if (result.Success) Confirm(hwnd);
+        else if (_api.GetIdentity(hwnd) != identity) Forget(hwnd);
+        // 超时不丢弃已排队请求：目标恢复响应后可能才执行，仍需跟踪并允许撤销。
+        return result;
     }
 
-    /// <summary>
-    /// 取消所有窗口的置顶状态。
-    /// </summary>
-    public void ClearAll()
+    public async Task<WindowOperation> UnpinAsync(IntPtr hwnd, CancellationToken cancellation = default)
     {
-        List<IntPtr> hwnds;
-        lock (_pinnedWindows)
-        {
-            hwnds = new List<IntPtr>(_pinnedWindows.Keys);
-            _pinnedWindows.Clear();
-        }
+        if (!_windows.TryGetValue(hwnd, out var info)) return WindowOperation.Ok;
+        if (!IsSameWindow(hwnd)) { Forget(hwnd); return WindowOperation.Ok; }
+        var result = Request(hwnd, info.Identity, info.OriginallyTopMost);
+        if (!result.Success) return result;
+        result = await VerifyAsync(hwnd, info.Identity, info.OriginallyTopMost, cancellation);
+        if (result.Success) Forget(hwnd);
+        return result;
+    }
 
-        foreach (var hwnd in hwnds)
+    private WindowOperation Request(IntPtr hwnd, WindowIdentity identity, bool value)
+    {
+        if (_api.GetIdentity(hwnd) != identity) return WindowOperation.Failed("目标窗口已关闭或已更换。");
+        return _api.SetTopMost(hwnd, value, out int code) ? WindowOperation.Ok :
+            WindowOperation.Failed($"无法修改窗口置顶状态：{new Win32Exception(code).Message}（{code}）");
+    }
+
+    private async Task<WindowOperation> VerifyAsync(IntPtr hwnd, WindowIdentity identity, bool value, CancellationToken cancellation)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
         {
-            try
+            if (cancellation.IsCancellationRequested) return new(false, "操作已取消。");
+            if (_api.GetIdentity(hwnd) != identity) return WindowOperation.Failed("目标窗口已关闭或已更换。");
+            if (_api.IsTopMost(hwnd) == value) return WindowOperation.Ok;
+            // 保持 UI 消息循环运行，允许窗口完成样式更新。
+            try { await Task.Delay(30, cancellation); }
+            catch (OperationCanceledException) { return new(false, "操作已取消。"); }
+        }
+        return WindowOperation.Failed("尚未确认窗口状态，已保留记录；可稍后重试或取消所有置顶。");
+    }
+
+    // 消息循环结束时不再等待异步回调，尽力恢复每个有效窗口并短暂确认异步还原结果。
+    public int ClearAll()
+    {
+        var pending = new List<(IntPtr Hwnd, PinnedWindowInfo Info)>();
+        int failed = 0;
+        foreach (var hwnd in Handles)
+        {
+            if (!_windows.TryGetValue(hwnd, out var info)) continue;
+            if (!IsSameWindow(hwnd)) { Forget(hwnd); continue; }
+            var result = Request(hwnd, info.Identity, info.OriginallyTopMost);
+            if (!result.Success) { failed++; continue; }
+            if (_api.IsTopMost(hwnd) == info.OriginallyTopMost) Forget(hwnd);
+            else pending.Add((hwnd, info));
+        }
+        if (pending.Count > 0)
+        {
+            for (int i = 0; i < 6 && pending.Count > 0; i++)
             {
-                if (User32.IsWindow(hwnd))
+                Thread.Sleep(10);
+                for (int j = pending.Count - 1; j >= 0; j--)
                 {
-                    User32.SetWindowPos(
-                        hwnd,
-                        HWND.NOTOPMOST,
-                        0, 0, 0, 0,
-                        SetWindowPosFlags.SWP_NOMOVE | SetWindowPosFlags.SWP_NOSIZE |
-                        SetWindowPosFlags.SWP_NOACTIVATE | SetWindowPosFlags.SWP_ASYNCWINDOWPOS);
+                    var (hwnd, info) = pending[j];
+                    if (!IsSameWindow(hwnd) || _api.IsTopMost(hwnd) == info.OriginallyTopMost)
+                    {
+                        Forget(hwnd);
+                        pending.RemoveAt(j);
+                    }
                 }
             }
-            catch
-            {
-                // 忽略单个窗口的清理错误
-            }
+            failed += pending.Count;
         }
-    }
-
-    /// <summary>
-    /// 获取已置顶窗口的标题。
-    /// </summary>
-    public string? GetWindowTitle(IntPtr hwnd)
-    {
-        lock (_pinnedWindows)
-        {
-            if (_pinnedWindows.TryGetValue(hwnd, out var info))
-                return info.Title;
-        }
-        return GetWindowTitleSafe(hwnd);
-    }
-
-    /// <summary>
-    /// 更新已置顶窗口的标题（窗口可能重命名）。
-    /// </summary>
-    public void UpdateWindowTitle(IntPtr hwnd)
-    {
-        lock (_pinnedWindows)
-        {
-            if (_pinnedWindows.TryGetValue(hwnd, out var info))
-            {
-                info.Title = GetWindowTitleSafe(hwnd);
-            }
-        }
-    }
-
-    /// <summary>
-    /// 安全地获取窗口标题。
-    /// </summary>
-    private static string? GetWindowTitleSafe(IntPtr hwnd)
-    {
-        try
-        {
-            int len = User32.GetWindowTextLengthW(hwnd);
-            if (len > 0)
-            {
-                var sb = new System.Text.StringBuilder(len + 1);
-                User32.GetWindowTextW(hwnd, sb, sb.Capacity);
-                return sb.ToString();
-            }
-        }
-        catch { }
-        return null;
+        return failed;
     }
 }

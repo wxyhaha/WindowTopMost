@@ -14,7 +14,12 @@ internal sealed class HiddenWindow : NativeWindow, IDisposable
     /// <summary>
     /// 按下全局快捷键时触发。
     /// </summary>
-    public event EventHandler? HotkeyPressed;
+    public event Action<int>? HotkeyPressed;
+
+    /// <summary>
+    /// Windows 会话结束（注销/关机）时触发。
+    /// </summary>
+    public event Action? SessionEnding;
 
     public HiddenWindow()
     {
@@ -38,13 +43,12 @@ internal sealed class HiddenWindow : NativeWindow, IDisposable
         {
             case WM.WM_HOTKEY:
                 // 全局快捷键触发
-                HotkeyPressed?.Invoke(this, EventArgs.Empty);
+                HotkeyPressed?.Invoke(m.WParam.ToInt32());
                 return;
-
-            case WM.WM_DESTROY:
-                // 窗口销毁时退出消息循环
-                System.Windows.Forms.Application.Exit();
-                break;
+            case WM.WM_ENDSESSION:
+                if (m.WParam != IntPtr.Zero)
+                    SessionEnding?.Invoke();
+                return;
         }
 
         base.WndProc(ref m);

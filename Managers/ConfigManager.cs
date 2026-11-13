@@ -2,60 +2,69 @@ using System.Text.Json;
 
 namespace WindowTopMost.Managers;
 
-/// <summary>
-/// 配置文件管理。
-/// 读写程序目录下的 config.json，使用 System.Text.Json 序列化。
-/// </summary>
-internal class ConfigManager
+internal sealed class ConfigManager
 {
     private readonly string _configPath;
-
-    public ConfigManager()
+    private readonly string _legacyPath;
+    private static readonly JsonSerializerOptions Options = new()
     {
-        _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+    };
+    public string? LoadWarning { get; private set; }
+
+    public ConfigManager(string? configPath = null, string? legacyPath = null)
+    {
+        _configPath = configPath ?? Path.Combine(AppLog.DataDirectory, "config.json");
+        _legacyPath = legacyPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
     }
 
-    /// <summary>
-    /// 默认配置（首次运行时使用）。
-    /// </summary>
-    private static Config DefaultConfig => new();
-
-    /// <summary>
-    /// 从 config.json 加载配置。文件不存在或格式错误时返回默认配置。
-    /// </summary>
     public Config Load()
     {
+        LoadWarning = null;
+        string source = File.Exists(_configPath) ? _configPath : _legacyPath;
+        if (!File.Exists(source)) return new Config();
         try
         {
-            if (!File.Exists(_configPath))
-                return DefaultConfig;
-
-            var json = File.ReadAllText(_configPath);
-            var config = JsonSerializer.Deserialize<Config>(json);
-            return config ?? DefaultConfig;
-        }
-        catch
-        {
-            return DefaultConfig;
-        }
-    }
-
-    /// <summary>
-    /// 保存配置到 config.json。
-    /// </summary>
-    public void Save(Config config)
-    {
-        try
-        {
-            var json = JsonSerializer.Serialize(config, new JsonSerializerOptions
+            var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(source), Options)
+                ?? throw new InvalidDataException("配置为空");
+            if (!Hotkey.TryParse(config.Hotkey, out var hotkey))
+                throw new InvalidDataException("快捷键格式无效");
+            config.Hotkey = hotkey.ToString();
+            if (source != _configPath)
             {
-                WriteIndented = true
-            });
-            File.WriteAllText(_configPath, json);
+                try { Save(config); }
+                catch (Exception ex)
+                { LoadWarning = "旧配置已读取，但迁移到用户目录失败。"; AppLog.Write(LoadWarning, ex); }
+            }
+            return config;
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Save config failed: {ex.Message}");
+            LoadWarning = "配置读取失败，已使用默认设置；原配置文件未改动。";
+            AppLog.Write(LoadWarning, ex);
+            return new Config();
+        }
+    }
+
+    public void Save(Config config)
+    {
+        if (!Hotkey.TryParse(config.Hotkey, out _)) throw new InvalidDataException("快捷键格式无效");
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_configPath))!);
+        string temporary = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, config, Options);
+                stream.Flush(true);
+            }
+            File.Move(temporary, _configPath, true);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
         }
     }
 }

@@ -1,27 +1,29 @@
 namespace WindowTopMost;
 
-/// <summary>
-/// 应用程序入口。
-/// 启动后台常驻程序，无主窗口，驻留系统托盘。
-/// </summary>
-static class Program
+internal static class Program
 {
     [STAThread]
-    static void Main()
+    private static void Main()
     {
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-
+        using var instance = new Mutex(true, @"Local\WindowTopMost.SingleInstance", out bool first);
+        if (!first) return;
         try
         {
-            Application.Run(new AppContext());
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+                AppLog.Write("未处理异常", args.ExceptionObject as Exception);
+            using var context = new AppContext();
+            Application.Run(context);
         }
         catch (Exception ex)
         {
-            // 未捕获的异常记录到事件日志
-            System.Diagnostics.Debug.WriteLine($"Fatal error: {ex}");
-            // 重启前清理
+            AppLog.Write("程序运行失败", ex);
+            MessageBox.Show("程序运行失败，详情已写入用户目录中的 WindowTopMost\\app.log。",
+                "WindowTopMost", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        finally { instance.ReleaseMutex(); }
     }
 }

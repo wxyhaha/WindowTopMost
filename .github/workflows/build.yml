@@ -1,0 +1,18 @@
+name: Windows build and regression tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Regression tests
+        run: dotnet run --project tests/WindowTopMost.Tests -c Release
+      - name: Publish self-contained executable
+        run: dotnet publish WindowTopMost.csproj -c Release -o publish
